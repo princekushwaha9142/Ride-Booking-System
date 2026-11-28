@@ -3,7 +3,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -38,6 +38,13 @@ class DriverProfile(Base, TimestampMixin):
             name="online_requires_approval",
         ),
         Index("ix_driver_profiles_status_created", "verification_status", "created_at"),
+        # A ride can be the active ride of at most one driver.
+        Index(
+            "uq_driver_profiles_active_ride",
+            "active_ride_id",
+            unique=True,
+            postgresql_where=text("active_ride_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=uuid.uuid4)
@@ -57,8 +64,11 @@ class DriverProfile(Base, TimestampMixin):
         default=Availability.OFFLINE.value,
         server_default=Availability.OFFLINE.value,
     )
-    # No foreign key yet: the rides table arrives in Phase 5 (FK added there).
-    active_ride_id: Mapped[uuid.UUID | None] = mapped_column(nullable=True)
+    # The ride this driver is currently committed to (FK added in migration 0004).
+    # use_alter=True because rides also points back at driver_profiles (circular FKs).
+    active_ride_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("rides.id", ondelete="SET NULL", use_alter=True), nullable=True
+    )
 
     reviewed_by_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True

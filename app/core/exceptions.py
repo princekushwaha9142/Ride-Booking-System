@@ -46,6 +46,16 @@ class ConflictError(AppError):
     code = "conflict"
     default_message = "Conflict"
 
+class UnprocessableError(AppError):
+    
+    status_code = 422
+    code = "invalid_request"
+    default_message = "The request could not be processed"
+
+
+class IdempotencyKeyReuseError(UnprocessableError):
+    code = "idempotency_key_reused"
+    default_message = "Idempotency-Key was already used with a different request"
 
 def _error_response(
     status_code: int,

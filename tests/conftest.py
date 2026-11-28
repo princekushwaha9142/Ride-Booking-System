@@ -1,5 +1,6 @@
 import os
 from collections.abc import Iterator
+from decimal import Decimal
 from pathlib import Path
 
 from dotenv import dotenv_values
@@ -30,16 +31,18 @@ from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
+from app.api.deps import get_distance_provider, get_fare_config  # noqa: E402
 from app.db.session import engine  # noqa: E402
 from app.main import app  # noqa: E402
-from tests.helpers import login, register  # noqa: E402
+from app.services.distance import HaversineDistanceProvider  # noqa: E402
+from tests.helpers import TEST_FARE_CONFIG, login, register  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture(scope="session", autouse=True)
 def apply_migrations() -> None:
-    
+    """Build the test schema with the REAL migrations, so migrations are tested too."""
     cfg = Config(str(_ROOT / "alembic.ini"))
     cfg.set_main_option("script_location", str(_ROOT / "alembic"))
     command.upgrade(cfg, "head")
@@ -47,14 +50,23 @@ def apply_migrations() -> None:
 
 @pytest.fixture(autouse=True)
 def clean_database(apply_migrations: None) -> None:
-    
+    """Every test starts from empty tables, so tests are independent and deterministic."""
     with engine.begin() as conn:
         conn.execute(
-            text("TRUNCATE TABLE vehicles, driver_profiles, refresh_tokens, users RESTART IDENTITY CASCADE"))
+            text(
+                "TRUNCATE TABLE ride_events, rides, idempotency_records, vehicles, "
+                "driver_profiles, refresh_tokens, users RESTART IDENTITY CASCADE"
+            )
+        )
 
 
 @pytest.fixture()
 def client() -> Iterator[TestClient]:
+    # Pricing and speed are pinned so fare assertions never depend on your .env.
+    app.dependency_overrides[get_fare_config] = lambda: TEST_FARE_CONFIG
+    app.dependency_overrides[get_distance_provider] = lambda: HaversineDistanceProvider(
+        Decimal("30")
+    )
     with TestClient(app) as c:
         yield c
     app.dependency_overrides.clear()

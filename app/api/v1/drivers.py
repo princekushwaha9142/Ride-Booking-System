@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, status
 from sqlalchemy.orm import Session
-
+from app.schemas.ride import RideResponse, ride_to_response
+from app.services import ride_service
 from app.api.deps import get_db, require_roles
 from app.db.models.driver_profile import DriverProfile
 from app.db.models.user import Role, User
@@ -37,3 +38,9 @@ def update_my_availability(
     payload: AvailabilityUpdate, db: Session = Depends(get_db), user: User = Depends(driver_only)
 ) -> DriverProfile:
     return driver_service.set_availability(db, user, payload.availability)
+
+@router.get("/me/active-ride", response_model=RideResponse)
+def read_my_active_ride(
+    db: Session = Depends(get_db), user: User = Depends(driver_only)
+) -> RideResponse:
+    return ride_to_response(ride_service.get_active_ride_for_driver(db, user))

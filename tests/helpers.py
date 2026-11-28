@@ -9,7 +9,13 @@ from app.core.security import hash_password
 from app.db.models.user import User
 from app.db.session import SessionLocal
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone 
+from decimal import Decimal
 
+from sqlalchemy import text  
+
+from app.db.models.ride import Ride
+from app.services.fare_service import FareConfig, calculate_fare
 from sqlalchemy import event, text
 
 from app.db.models.driver_profile import DriverProfile
@@ -184,7 +190,180 @@ def set_active_ride_in_db(profile_id: str | uuid.UUID) -> None:
             {"ride": uuid.uuid4(), "pid": profile_id},
         )
         db.commit()
+TEST_FARE_CONFIG = FareConfig(
+    currency="INR",
+    base_fare=Decimal("30.00"),
+    per_km=Decimal("12.00"),
+    per_minute=Decimal("1.50"),
+    minimum_fare=Decimal("50.00"),
+    booking_fee=Decimal("5.00"),
+    tax_rate=Decimal("0.05"),
+    cancellation_fee=Decimal("30.00"),
+)
 
+# 0.09 degrees of latitude is about 10 km, so the straight-line distance is 10.01 km
+# and the estimated duration (30 km/h assumption) is 21 minutes.
+PICKUP = {"latitude": 26.9, "longitude": 75.8, "address": "Pickup point"}
+DESTINATION = {"latitude": 26.99, "longitude": 75.8, "address": "Destination point"}
+
+_DRIVER_BOUND = {"DRIVER_ASSIGNED", "ARRIVED", "IN_PROGRESS"}
+
+
+def ride_body(**overrides) -> dict:
+    return {"pickup": PICKUP, "destination": DESTINATION, **overrides}
+
+
+def me_id(client: TestClient, tokens: dict) -> str:
+    response = client.get("/api/v1/users/me", headers=auth_header(tokens["access_token"]))
+    return response.json()["id"]
+
+
+def rider_session(client: TestClient, n: int = 1) -> dict:
+    email = f"rider{n}@example.com"
+    assert register(client, email=email, full_name=f"Rider {n}").status_code == 201
+    return login_tokens(client, email)
+
+
+def estimate(client: TestClient, tokens: dict, body: dict | None = None):
+    return client.post(
+        "/api/v1/rides/estimate",
+        json=body or ride_body(),
+        headers=auth_header(tokens["access_token"]),
+    )
+
+
+def request_ride(
+    client: TestClient, tokens: dict, *, key: str | None = None, body: dict | None = None
+):
+    headers = {**auth_header(tokens["access_token"]), "Idempotency-Key": key or uuid.uuid4().hex}
+    return client.post("/api/v1/rides", json=body or ride_body(), headers=headers)
+
+
+def ride_action(client: TestClient, tokens: dict, ride_id: str, action: str, body=None):
+    return client.post(
+        f"/api/v1/rides/{ride_id}/{action}",
+        json=body,
+        headers=auth_header(tokens["access_token"]),
+    )
+
+
+def get_ride(client: TestClient, tokens: dict, ride_id: str):
+    return client.get(f"/api/v1/rides/{ride_id}", headers=auth_header(tokens["access_token"]))
+
+
+def get_events(client: TestClient, tokens: dict, ride_id: str):
+    return client.get(
+        f"/api/v1/rides/{ride_id}/events", headers=auth_header(tokens["access_token"])
+    )
+
+
+def count_rows(table: str) -> int:
+    with SessionLocal() as db:
+        return db.execute(text(f"SELECT count(*) FROM {table}")).scalar_one()  # trusted literal
+
+
+def db_scalar(sql: str, **params):
+    with SessionLocal() as db:
+        return db.execute(text(sql), params).scalar_one_or_none()
+
+
+def assign_ride_in_db(ride_id: str | uuid.UUID, driver_profile_id: str | uuid.UUID) -> None:
+    """Stands in for Phase 6's `accept`: attach the driver and mark the ride assigned."""
+    ride, driver = uuid.UUID(str(ride_id)), uuid.UUID(str(driver_profile_id))
+    with SessionLocal() as db:
+        db.execute(
+            text(
+                "UPDATE rides SET driver_id = :d, status = 'DRIVER_ASSIGNED', "
+                "assigned_at = now() WHERE id = :r"
+            ),
+            {"d": driver, "r": ride},
+        )
+        db.execute(
+            text("UPDATE driver_profiles SET active_ride_id = :r WHERE id = :d"),
+            {"d": driver, "r": ride},
+        )
+        db.commit()
+
+
+def set_ride_started_minutes_ago(ride_id: str, minutes: int) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            text("UPDATE rides SET started_at = now() - make_interval(mins => :m) WHERE id = :r"),
+            {"m": minutes, "r": uuid.UUID(str(ride_id))},
+        )
+        db.commit()
+
+
+def assigned_ride(client: TestClient):
+    """A rider, a driver, and a ride already assigned to that driver."""
+    rider = rider_session(client, 1)
+    driver, profile = onboard_driver(client, 1)
+    ride_id = request_ride(client, rider).json()["id"]
+    assign_ride_in_db(ride_id, profile["id"])
+    return rider, driver, ride_id, profile
+
+
+def build_ride(
+    *,
+    rider_id: uuid.UUID,
+    status: str = "REQUESTED",
+    driver_id: uuid.UUID | None = None,
+    created_at: datetime | None = None,
+) -> Ride:
+    """An in-memory Ride with valid defaults (not yet saved)."""
+    snapshot = calculate_fare(
+        Decimal("10.01"), 21, TEST_FARE_CONFIG,
+        is_estimate=True, distance_source="haversine_straight_line",
+    ).to_dict()
+    now = datetime.now(timezone.utc)
+    ride = Ride(
+        id=uuid.uuid4(),
+        rider_id=rider_id,
+        driver_id=driver_id,
+        status=status,
+        pickup_lat=Decimal("26.900000"),
+        pickup_lng=Decimal("75.800000"),
+        dest_lat=Decimal("26.990000"),
+        dest_lng=Decimal("75.800000"),
+        distance_km=Decimal("10.01"),
+        estimated_duration_min=21,
+        currency="INR",
+        estimated_fare=Decimal("195.95"),
+        fare_snapshot=snapshot,
+    )
+    if created_at is not None:
+        ride.created_at = created_at
+    if status == "COMPLETED":
+        ride.final_fare = Decimal("195.95")
+        ride.final_fare_snapshot = snapshot
+        ride.completed_at = now
+    if status == "CANCELLED":
+        ride.cancelled_by = "RIDER"
+        ride.cancelled_at = now
+    return ride
+
+
+def insert_ride(**kwargs) -> uuid.UUID:
+    """Save a ride directly (and attach it to the driver if the status requires it)."""
+    ride = build_ride(**kwargs)
+    with SessionLocal() as db:
+        db.add(ride)
+        db.flush()
+        if ride.status in _DRIVER_BOUND and ride.driver_id is not None:
+            db.execute(
+                text("UPDATE driver_profiles SET active_ride_id = :r WHERE id = :d"),
+                {"r": ride.id, "d": ride.driver_id},
+            )
+        db.commit()
+        return ride.id
+
+
+def set_active_ride_in_db(profile_id: str | uuid.UUID) -> uuid.UUID:
+    """Give the driver a REAL assigned ride (a rider and ride are created for it)."""
+    rider_id = create_user_in_db(email=f"rider-{uuid.uuid4().hex[:8]}@example.com", role="RIDER")
+    return insert_ride(
+        rider_id=rider_id, driver_id=uuid.UUID(str(profile_id)), status="DRIVER_ASSIGNED"
+    )
 
 @contextmanager
 def count_queries():
