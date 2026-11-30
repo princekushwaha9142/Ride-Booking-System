@@ -31,11 +31,11 @@ from alembic.config import Config  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 from sqlalchemy import text  # noqa: E402
 
-from app.api.deps import get_distance_provider, get_fare_config  # noqa: E402
+from app.api.deps import get_distance_provider, get_fare_config, get_matching_config  # noqa: E402
 from app.db.session import engine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services.distance import HaversineDistanceProvider  # noqa: E402
-from tests.helpers import TEST_FARE_CONFIG, login, register  # noqa: E402
+from tests.helpers import TEST_FARE_CONFIG, TEST_MATCHING_CONFIG, login, register  # noqa: E402
 
 _ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,7 +54,7 @@ def clean_database(apply_migrations: None) -> None:
     with engine.begin() as conn:
         conn.execute(
             text(
-                "TRUNCATE TABLE ride_events, rides, idempotency_records, vehicles, "
+                "TRUNCATE TABLE ride_events, ride_offers, rides, idempotency_records, vehicles, "
                 "driver_profiles, refresh_tokens, users RESTART IDENTITY CASCADE"
             )
         )
@@ -62,8 +62,9 @@ def clean_database(apply_migrations: None) -> None:
 
 @pytest.fixture()
 def client() -> Iterator[TestClient]:
-    # Pricing and speed are pinned so fare assertions never depend on your .env.
+    # Pricing, speed and matching timings are pinned so assertions never depend on your .env.
     app.dependency_overrides[get_fare_config] = lambda: TEST_FARE_CONFIG
+    app.dependency_overrides[get_matching_config] = lambda: TEST_MATCHING_CONFIG
     app.dependency_overrides[get_distance_provider] = lambda: HaversineDistanceProvider(
         Decimal("30")
     )

@@ -1,31 +1,28 @@
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 import jwt
 from fastapi.testclient import TestClient
+from sqlalchemy import event, text
 
 from app.core.config import get_settings
 from app.core.security import hash_password
-from app.db.models.user import User
-from app.db.session import SessionLocal
-from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone 
-from decimal import Decimal
-
-from sqlalchemy import text  
-
-from app.db.models.ride import Ride
-from app.services.fare_service import FareConfig, calculate_fare
-from sqlalchemy import event, text
-
 from app.db.models.driver_profile import DriverProfile
+from app.db.models.ride import Ride
+from app.db.models.ride_offer import RideOffer
+from app.db.models.user import User
 from app.db.models.vehicle import Vehicle
-from app.db.session import engine
+from app.db.session import SessionLocal, engine
+from app.services.fare_service import FareConfig, calculate_fare
+from app.services.matching_service import MatchingConfig
 
 DEFAULT_EMAIL = "rider@example.com"
 DEFAULT_PASSWORD = "CorrectHorse1"
 
 
+# --- Auth (Phase 3) --------------------------------------------------------------
 def register(
     client: TestClient,
     *,
@@ -57,7 +54,7 @@ def auth_header(access_token: str) -> dict[str, str]:
 
 
 def create_user_in_db(*, email: str, role: str, password: str = DEFAULT_PASSWORD) -> uuid.UUID:
-    """Insert a user directly (used for roles that cannot self-register, like ADMIN)."""
+
     with SessionLocal() as db:
         user = User(
             email=email,
@@ -77,7 +74,7 @@ def make_token(
     token_type: str = "access",
     key: str | None = None,
 ) -> str:
-    """Build a JWT by hand, to test expired / wrong-key / wrong-type tokens."""
+    
     now = datetime.now(timezone.utc)
     payload = {
         "sub": str(sub),
@@ -87,6 +84,8 @@ def make_token(
     }
     return jwt.encode(payload, key or get_settings().secret_key, algorithm="HS256")
 
+
+# --- Drivers and admin (Phase 4) ---------------------------------------------------
 def login_tokens(client: TestClient, email: str, password: str = DEFAULT_PASSWORD) -> dict:
     response = login(client, email=email, password=password)
     assert response.status_code == 200, response.text
@@ -111,7 +110,7 @@ def driver_payload(
 
 
 def onboard_driver(client: TestClient, n: int = 1) -> tuple[dict, dict]:
-    """Register a driver, log in, and submit an application. Returns (tokens, profile)."""
+
     email = f"driver{n}@example.com"
     assert register(client, email=email, full_name=f"Driver {n}", role="DRIVER").status_code == 201
     tokens = login_tokens(client, email)
@@ -157,12 +156,12 @@ def get_my_driver(client: TestClient, tokens: dict):
 def create_driver_in_db(
     *, email: str, verification_status: str = "PENDING", availability: str = "OFFLINE"
 ) -> uuid.UUID:
-    
+    """Insert a driver user + profile directly. Returns the profile id."""
     user_id = create_user_in_db(email=email, role="DRIVER")
     with SessionLocal() as db:
         profile = DriverProfile(
             user_id=user_id,
-            license_number="RJ1420110099999",
+            license_number="LIC" + uuid.uuid4().hex[:12].upper(),
             verification_status=verification_status,
             availability=availability,
         )
@@ -183,13 +182,21 @@ def make_vehicle(profile_id: uuid.UUID, plate: str, *, active: bool = True) -> V
     )
 
 
-def set_active_ride_in_db(profile_id: str | uuid.UUID) -> None:
-    with SessionLocal() as db:
-        db.execute(
-            text("UPDATE driver_profiles SET active_ride_id = :ride WHERE id = :pid"),
-            {"ride": uuid.uuid4(), "pid": profile_id},
-        )
-        db.commit()
+@contextmanager
+def count_queries():
+    statements: list[str] = []
+
+    def _before(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", _before)
+    try:
+        yield statements
+    finally:
+        event.remove(engine, "before_cursor_execute", _before)
+
+
+# --- Rides and fares (Phase 5) ------------------------------------------------------
 TEST_FARE_CONFIG = FareConfig(
     currency="INR",
     base_fare=Decimal("30.00"),
@@ -268,7 +275,7 @@ def db_scalar(sql: str, **params):
 
 
 def assign_ride_in_db(ride_id: str | uuid.UUID, driver_profile_id: str | uuid.UUID) -> None:
-    """Stands in for Phase 6's `accept`: attach the driver and mark the ride assigned."""
+    """Attach a driver to a ride directly and mark it assigned (bypasses matching)."""
     ride, driver = uuid.UUID(str(ride_id)), uuid.UUID(str(driver_profile_id))
     with SessionLocal() as db:
         db.execute(
@@ -344,7 +351,7 @@ def build_ride(
 
 
 def insert_ride(**kwargs) -> uuid.UUID:
-    """Save a ride directly (and attach it to the driver if the status requires it)."""
+
     ride = build_ride(**kwargs)
     with SessionLocal() as db:
         db.add(ride)
@@ -359,21 +366,121 @@ def insert_ride(**kwargs) -> uuid.UUID:
 
 
 def set_active_ride_in_db(profile_id: str | uuid.UUID) -> uuid.UUID:
-    """Give the driver a REAL assigned ride (a rider and ride are created for it)."""
+
     rider_id = create_user_in_db(email=f"rider-{uuid.uuid4().hex[:8]}@example.com", role="RIDER")
     return insert_ride(
         rider_id=rider_id, driver_id=uuid.UUID(str(profile_id)), status="DRIVER_ASSIGNED"
     )
 
-@contextmanager
-def count_queries():
-    statements: list[str] = []
 
-    def _before(conn, cursor, statement, parameters, context, executemany):
-        statements.append(statement)
+# --- Matching (Phase 6) ---------------------------------------------------------------
+TEST_MATCHING_CONFIG = MatchingConfig(
+    offer_ttl=timedelta(seconds=20),
+    request_timeout=timedelta(seconds=180),
+    radius_km=Decimal("5"),
+    location_max_age=timedelta(seconds=60),
+)
 
-    event.listen(engine, "before_cursor_execute", _before)
-    try:
-        yield statements
-    finally:
-        event.remove(engine, "before_cursor_execute", _before)
+
+def db_rows(sql: str, **params) -> list:
+    with SessionLocal() as db:
+        return list(db.execute(text(sql), params).all())
+
+
+def set_driver_location_in_db(
+    profile_id: str | uuid.UUID, lat: float, lng: float, *, age_seconds: float = 0
+) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            text(
+                "UPDATE driver_profiles SET last_lat = :lat, last_lng = :lng, "
+                "last_location_at = now() - make_interval(secs => :age) WHERE id = :p"
+            ),
+            {
+                "lat": Decimal(str(lat)),
+                "lng": Decimal(str(lng)),
+                "age": float(age_seconds),
+                "p": uuid.UUID(str(profile_id)),
+            },
+        )
+        db.commit()
+
+
+def online_driver(
+    client: TestClient,
+    admin: dict,
+    n: int,
+    *,
+    lat: float = 26.905,
+    lng: float = 75.8,
+    age_seconds: float = 0,
+) -> tuple[dict, dict]:
+    tokens, profile = onboard_driver(client, n)
+    assert review(client, admin, profile["id"]).status_code == 200
+    assert set_availability(client, tokens, "ONLINE").status_code == 200
+    set_driver_location_in_db(profile["id"], lat, lng, age_seconds=age_seconds)
+    return tokens, profile
+
+
+def matching_world(client: TestClient):
+    admin = admin_tokens(client)
+    rider = rider_session(client, 1)
+    a, pa = online_driver(client, admin, 1, lat=26.905)
+    b, pb = online_driver(client, admin, 2, lat=26.92)
+    return admin, rider, (a, pa), (b, pb)
+
+
+def get_offer(client: TestClient, tokens: dict):
+    return client.get("/api/v1/drivers/me/offer", headers=auth_header(tokens["access_token"]))
+
+
+def run_tick(client: TestClient, admin: dict):
+    return client.post(
+        "/api/v1/admin/dispatch/tick", headers=auth_header(admin["access_token"])
+    )
+
+
+def offer_statuses(ride_id: str | uuid.UUID) -> dict[str, str]:
+    """{driver_profile_id: offer_status} for a ride."""
+    rows = db_rows(
+        "SELECT driver_id, status FROM ride_offers WHERE ride_id = :r",
+        r=uuid.UUID(str(ride_id)),
+    )
+    return {str(driver_id): status for driver_id, status in rows}
+
+
+def expire_offers_in_db(ride_id: str | uuid.UUID) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            text(
+                "UPDATE ride_offers SET offered_at = now() - interval '1 minute', "
+                "expires_at = now() - interval '1 second' "
+                "WHERE ride_id = :r AND status = 'OFFERED'"
+            ),
+            {"r": uuid.UUID(str(ride_id))},
+        )
+        db.commit()
+
+
+def age_ride_in_db(ride_id: str | uuid.UUID, seconds: float) -> None:
+    with SessionLocal() as db:
+        db.execute(
+            text("UPDATE rides SET requested_at = now() - make_interval(secs => :s) WHERE id = :r"),
+            {"s": float(seconds), "r": uuid.UUID(str(ride_id))},
+        )
+        db.commit()
+
+
+def build_offer(*, ride_id: uuid.UUID, driver_id: uuid.UUID, status: str = "OFFERED") -> RideOffer:
+    now = datetime.now(timezone.utc)
+    offer = RideOffer(
+        ride_id=ride_id,
+        driver_id=driver_id,
+        status=status,
+        distance_to_pickup_km=Decimal("1.00"),
+        offered_at=now,
+        expires_at=now + timedelta(seconds=20),
+    )
+    if status != "OFFERED":
+        offer.resolved_at = now
+    return offer

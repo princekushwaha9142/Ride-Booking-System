@@ -10,6 +10,12 @@ from app.schemas.common import Page
 from app.schemas.driver import ApprovalUpdate, DriverAdminResponse
 from app.schemas.user import UserResponse
 from app.services import admin_service
+from dataclasses import asdict
+
+from app.api.deps import get_matching_config
+from app.schemas.offer import DispatchTickResponse
+from app.services import matching_service
+from app.services.matching_service import MatchingConfig
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 admin_only = require_roles(Role.ADMIN)
@@ -51,3 +57,12 @@ def review_driver(
     admin: User = Depends(admin_only),
 ) -> DriverProfile:
     return admin_service.review_driver(db, admin, driver_id, payload.status, payload.reason)
+
+@router.post("/dispatch/tick", response_model=DispatchTickResponse)
+def trigger_dispatch_tick(
+    db: Session = Depends(get_db),
+    _admin: User = Depends(admin_only),
+    matching: MatchingConfig = Depends(get_matching_config),
+) -> DispatchTickResponse:
+    
+    return DispatchTickResponse(**asdict(matching_service.run_dispatch_tick(db, matching)))

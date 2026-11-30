@@ -10,11 +10,13 @@ from app.api.deps import (
     get_db,
     get_distance_provider,
     get_fare_config,
+    get_matching_config,
     require_roles,
 )
 from app.db.models.ride import RideStatus
 from app.db.models.user import Role, User
 from app.schemas.common import Page
+from app.schemas.offer import OfferDecisionResponse
 from app.schemas.ride import (
     CancelRequest,
     CancelResponse,
@@ -25,9 +27,10 @@ from app.schemas.ride import (
     RideResponse,
     ride_to_response,
 )
-from app.services import ride_service
+from app.services import matching_service, ride_service
 from app.services.distance import DistanceProvider
 from app.services.fare_service import FareConfig
+from app.services.matching_service import MatchingConfig
 
 router = APIRouter(prefix="/rides", tags=["rides"])
 
@@ -64,12 +67,17 @@ def create_ride(
     user: User = Depends(rider_only),
     provider: DistanceProvider = Depends(get_distance_provider),
     config: FareConfig = Depends(get_fare_config),
+    matching: MatchingConfig = Depends(get_matching_config),
 ) -> RideResponse:
     ride, created = ride_service.create_ride(db, user, payload, idempotency_key, provider, config)
-    if not created:  # replay of an earlier identical request
+    body = ride_to_response(ride)  # built BEFORE dispatch, which commits/rolls back freely
+    if created:
+        # Booking is already committed; finding a driver is best-effort and retried by the tick.
+        matching_service.dispatch_quietly(db, ride.id, matching)
+    else:  # replay of an earlier identical request
         response.status_code = http_status.HTTP_200_OK
         response.headers["Idempotent-Replay"] = "true"
-    return ride_to_response(ride)
+    return body
 
 
 @router.get("", response_model=Page[RideResponse])
@@ -108,6 +116,29 @@ def read_ride_events(
     return ride_service.list_events(db, user, ride_id)
 
 
+@router.post("/{ride_id}/accept", response_model=RideResponse)
+def accept_ride(
+    ride_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(driver_only),
+    matching: MatchingConfig = Depends(get_matching_config),
+) -> RideResponse:
+    """Accept the ride currently offered to you. Idempotent for the same driver."""
+    return ride_to_response(matching_service.accept_offer(db, user, ride_id, matching))
+
+
+@router.post("/{ride_id}/reject", response_model=OfferDecisionResponse)
+def reject_ride(
+    ride_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(driver_only),
+    matching: MatchingConfig = Depends(get_matching_config),
+) -> OfferDecisionResponse:
+    """Decline the ride currently offered to you; it moves on to the next driver."""
+    decision = matching_service.reject_offer(db, user, ride_id, matching)
+    return OfferDecisionResponse(ride_id=decision.ride_id, status=decision.status)
+
+
 @router.post("/{ride_id}/arrive", response_model=RideResponse)
 def mark_arrived(
     ride_id: uuid.UUID, db: Session = Depends(get_db), user: User = Depends(driver_only)
@@ -139,15 +170,19 @@ def cancel_ride(
     db: Session = Depends(get_db),
     user: User = Depends(rider_or_driver),
     config: FareConfig = Depends(get_fare_config),
+    matching: MatchingConfig = Depends(get_matching_config),
 ) -> CancelResponse:
     """Rider: cancels the ride (fee once a driver is assigned).
-    Driver: releases the ride back to the queue for re-matching."""
+    Driver: releases the ride back to the queue, and it is re-offered to other drivers."""
     ride = ride_service.cancel_ride(
         db, user, ride_id, payload.reason if payload else None, config
     )
-    return CancelResponse(
+    body = CancelResponse(
         ride_id=ride.id,
         status=RideStatus(ride.status),
         cancelled_by=ride.cancelled_by,
         cancellation_fee=ride.cancellation_fee,
     )
+    if user.role == Role.DRIVER.value:
+        matching_service.dispatch_quietly(db, ride_id, matching)
+    return body

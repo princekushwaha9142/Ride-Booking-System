@@ -13,6 +13,7 @@ from app.db.models.user import Role, User
 from app.db.session import get_db
 from app.services.distance import DistanceProvider, HaversineDistanceProvider
 from app.services.fare_service import FareConfig
+from app.services.matching_service import MatchingConfig
 
 # auto_error=False so WE control the 401 format (and Swagger still shows "Authorize").
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -38,7 +39,7 @@ def get_current_user(
 
 
 def require_roles(*roles: Role) -> Callable[..., User]:
-    """Dependency factory: require_roles(Role.ADMIN) -> 403 for everyone else."""
+    
     allowed = {role.value for role in roles}
 
     def checker(user: User = Depends(get_current_user)) -> User:
@@ -50,13 +51,18 @@ def require_roles(*roles: Role) -> Callable[..., User]:
 
 
 def get_fare_config() -> FareConfig:
-    """Injected so tests (and later, per-city pricing) can swap it."""
+
     return FareConfig.from_settings(get_settings())
 
 
 def get_distance_provider() -> DistanceProvider:
-    """Injected so a routing-API provider can replace Haversine without touching services."""
+
     return HaversineDistanceProvider(get_settings().avg_speed_kmh)
+
+
+def get_matching_config() -> MatchingConfig:
+    
+    return MatchingConfig.from_settings(get_settings())
 
 
 __all__ = [
@@ -65,4 +71,5 @@ __all__ = [
     "require_roles",
     "get_fare_config",
     "get_distance_provider",
+    "get_matching_config",
 ]

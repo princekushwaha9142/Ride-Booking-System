@@ -12,18 +12,28 @@ from app.db.base import Base
 
 class EventType(str, enum.Enum):
     RIDE_REQUESTED = "RIDE_REQUESTED"
-    DRIVER_ASSIGNED = "DRIVER_ASSIGNED"  # written by the matching service (Phase 6)
+    DRIVER_OFFERED = "DRIVER_OFFERED"
+    OFFER_REJECTED = "OFFER_REJECTED"
+    OFFER_EXPIRED = "OFFER_EXPIRED"
+    DRIVER_ASSIGNED = "DRIVER_ASSIGNED"
     DRIVER_ARRIVED = "DRIVER_ARRIVED"
     RIDE_STARTED = "RIDE_STARTED"
     RIDE_COMPLETED = "RIDE_COMPLETED"
     RIDE_CANCELLED_BY_RIDER = "RIDE_CANCELLED_BY_RIDER"
     DRIVER_RELEASED = "DRIVER_RELEASED"
-    RIDE_EXPIRED = "RIDE_EXPIRED"  # written by the matching service (Phase 6)
+    RIDE_EXPIRED = "RIDE_EXPIRED"
+
+
+# Operational detail (who was asked, who declined). Only admins see these.
+INTERNAL_EVENT_TYPES = (
+    EventType.DRIVER_OFFERED.value,
+    EventType.OFFER_REJECTED.value,
+    EventType.OFFER_EXPIRED.value,
+)
 
 
 class RideEvent(Base):
-    """Append-only audit trail. A database trigger rejects UPDATE and DELETE."""
-
+    
     __tablename__ = "ride_events"
     __table_args__ = (Index("ix_ride_events_ride_id_id", "ride_id", "id"),)
 

@@ -45,6 +45,14 @@ class Settings(BaseSettings):
     ride_min_distance_km: Decimal = Field(default=Decimal("0.1"), ge=0)
     ride_max_distance_km: Decimal = Field(default=Decimal("100"), gt=0)
 
+    # --- Matching configuration -----------------------------------------------
+    # ILLUSTRATIVE defaults for a learning project
+    offer_ttl_seconds: int = Field(default=20, ge=1)             # how long one driver has to answer
+    ride_request_timeout_seconds: int = Field(default=180, ge=1)  # give up finding a driver after this
+    match_radius_km: Decimal = Field(default=Decimal("5"), gt=0)  # straight-line search radius
+    # Assumption: how old a driver's last location may be and still count as "live".
+    location_max_age_seconds: int = Field(default=60, ge=1)
+
 
     @model_validator(mode="after")
     def _reject_placeholder_secret_in_production(self) -> "Settings":

@@ -1,9 +1,9 @@
-"""Ride use-cases. Every state change follows the same recipe:
-lock the ride row -> validate the transition -> write ride + event -> commit once."""
+
 import math
 import uuid
 from datetime import datetime, timezone
 from decimal import Decimal
+from app.db.models.ride_event import INTERNAL_EVENT_TYPES, EventType, RideEvent
 
 from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -20,6 +20,7 @@ from app.core.exceptions import (
 from app.db.models.driver_profile import DriverProfile
 from app.db.models.ride import Ride, RideStatus
 from app.db.models.ride_event import EventType, RideEvent
+from app.db.models.ride_offer import OfferStatus, RideOffer
 from app.db.models.user import Role, User
 from app.db.utils import violated_constraint
 from app.schemas.ride import RideCreate, RideEstimateRequest
@@ -192,11 +193,11 @@ def get_ride_for_user(db: Session, user: User, ride_id: uuid.UUID) -> Ride:
 
 def list_events(db: Session, user: User, ride_id: uuid.UUID) -> list[RideEvent]:
     ride = get_ride_for_user(db, user, ride_id)  # same visibility rules as the ride itself
-    return list(
-        db.execute(
-            select(RideEvent).where(RideEvent.ride_id == ride.id).order_by(RideEvent.id)
-        ).scalars()
-    )
+    stmt = select(RideEvent).where(RideEvent.ride_id == ride.id)
+    if user.role != Role.ADMIN.value:
+        # Offer-level events (who was asked, who declined) are internal operational data.
+        stmt = stmt.where(RideEvent.event_type.not_in(INTERNAL_EVENT_TYPES))
+    return list(db.execute(stmt.order_by(RideEvent.id)).scalars())
 
 
 def get_active_ride_for_driver(db: Session, user: User) -> Ride:
@@ -283,7 +284,7 @@ def _transition(
 
 
 def _free_driver(db: Session, driver_id: uuid.UUID | None, ride_id: uuid.UUID) -> None:
-    """Clear the driver's active-ride pointer (only if it still points at THIS ride)."""
+    
     if driver_id is not None:
         db.execute(
             update(DriverProfile)
@@ -293,7 +294,7 @@ def _free_driver(db: Session, driver_id: uuid.UUID | None, ride_id: uuid.UUID) -
 
 
 def _noop(db: Session, ride_id: uuid.UUID) -> Ride:
-    """The ride is already in the requested state: succeed without changing anything."""
+    
     db.rollback()  # release the row lock
     return _reload(db, ride_id)
 
@@ -362,14 +363,21 @@ def _rider_cancel(
     )
     # The fee applies once a driver has been committed to this ride.
     fee_applies = prior in (RideStatus.DRIVER_ASSIGNED, RideStatus.ARRIVED)
+    now = utcnow()
     ride.cancellation_fee = config.cancellation_fee if fee_applies else money(Decimal("0"))
     ride.cancelled_by = Actor.RIDER.value
     ride.cancellation_reason = reason
-    ride.cancelled_at = utcnow()
+    ride.cancelled_at = now
+    # A driver who is still deciding must not be able to accept a cancelled ride.
+    db.execute(
+        update(RideOffer)
+        .where(RideOffer.ride_id == ride.id, RideOffer.status == OfferStatus.OFFERED.value)
+        .values(status=OfferStatus.CANCELLED.value, resolved_at=now)
+        .execution_options(synchronize_session=False)
+    )
     _free_driver(db, ride.driver_id, ride.id)
     db.commit()
     return _reload(db, ride_id)
-
 
 def _driver_release(db: Session, user: User, ride_id: uuid.UUID, reason: str | None) -> Ride:
     profile_id = _driver_profile_id(db, user)

@@ -1,9 +1,10 @@
 import enum
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, String, Text, text
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Numeric, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base, TimestampMixin
@@ -37,6 +38,15 @@ class DriverProfile(Base, TimestampMixin):
             "availability = 'OFFLINE' OR verification_status = 'APPROVED'",
             name="online_requires_approval",
         ),
+        CheckConstraint(
+            "(last_lat IS NULL) = (last_lng IS NULL) "
+            "AND (last_lat IS NULL) = (last_location_at IS NULL)",
+            name="location_complete",
+        ),
+        CheckConstraint(
+            "last_lat BETWEEN -90 AND 90 AND last_lng BETWEEN -180 AND 180",
+            name="location_valid",
+        ),
         Index("ix_driver_profiles_status_created", "verification_status", "created_at"),
         # A ride can be the active ride of at most one driver.
         Index(
@@ -44,6 +54,12 @@ class DriverProfile(Base, TimestampMixin):
             "active_ride_id",
             unique=True,
             postgresql_where=text("active_ride_id IS NOT NULL"),
+        ),
+        # Matching only looks at online drivers, so index just those rows.
+        Index(
+            "ix_driver_profiles_online",
+            "last_location_at",
+            postgresql_where=text("availability = 'ONLINE'"),
         ),
     )
 
@@ -64,8 +80,7 @@ class DriverProfile(Base, TimestampMixin):
         default=Availability.OFFLINE.value,
         server_default=Availability.OFFLINE.value,
     )
-    # The ride this driver is currently committed to (FK added in migration 0004).
-    # use_alter=True because rides also points back at driver_profiles (circular FKs).
+    
     active_ride_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("rides.id", ondelete="SET NULL", use_alter=True), nullable=True
     )
@@ -75,6 +90,11 @@ class DriverProfile(Base, TimestampMixin):
     )
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     rejection_reason: Mapped[str | None] = mapped_column(Text)
+
+    # Latest known position. Written by the location endpoint in Phase 7.
+    last_lat: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    last_lng: Mapped[Decimal | None] = mapped_column(Numeric(9, 6))
+    last_location_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Two FKs point at users (owner and reviewer), so we say which one this uses.
     user: Mapped["User"] = relationship(foreign_keys="DriverProfile.user_id")
